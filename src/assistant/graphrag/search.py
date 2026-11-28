@@ -4,21 +4,17 @@ import json
 import logging
 import re
 
-import networkx as nx
-
+from assistant.graphrag.extraction import _canon_for_match, _norm_code
 from assistant.infra.llm import LLMClient
 from assistant.infra.schemas import MAP_SCHEMA, Answer, KnowledgeBase
-from assistant.graphrag.extraction import _norm_code
 
 logger = logging.getLogger(__name__)
 
-_CODE_RE = re.compile(r"[A-Za-zА-Яа-я]{2,5}-\d+[A-Za-z]?")
-_CODE_TYPES = {"Part", "Model", "ErrorCode", "Procedure", "ProductLine"}
-_NAME_TYPES = {"Component", "Supplier"}
+_CODE_RE = re.compile(r"[A-Za-zА-Яа-я]{1,5}-\d+[A-Za-z]?")
 
 _LOCAL_PROMPT = """Ты — ассистент диспетчера сервисной службы «ПолярТех».
-Отвечай ТОЛЬКО по приведённым фактам из графа знаний. Не выдумывай коды
-деталей, моделей и чисел. Если данных нет — так и скажи.
+Отвечай ТОЛЬКО по приведённым фактам из графа знаний. Не выдумывай коды,
+числа и модели. Если данных нет — так и скажи.
 
 Факты:
 {context}
@@ -56,7 +52,10 @@ def _text_of(response) -> str:
 
 
 def _unknown_code_in(question: str, kb: KnowledgeBase) -> bool:
-    known = {_norm_code(n) for n in kb.graph.nodes}
+    known = {
+        _norm_code(str(attrs.get("name", "")))
+        for _, attrs in kb.graph.nodes(data=True)
+    }
     for match in _CODE_RE.finditer(question):
         if _norm_code(match.group(0)) not in known:
             return True
@@ -64,22 +63,16 @@ def _unknown_code_in(question: str, kb: KnowledgeBase) -> bool:
 
 
 def _find_anchors(question: str, kb: KnowledgeBase) -> list[str]:
-    q_lower = question.lower()
-    q_norm = _norm_code(question)
+    q_canon = _canon_for_match(question)
     anchors: list[str] = []
     for node_id, attrs in kb.graph.nodes(data=True):
-        name = str(attrs.get("name", ""))
-        etype = attrs.get("type", "")
-        if etype in _CODE_TYPES:
-            if _norm_code(name) and _norm_code(name) in q_norm:
-                anchors.append(node_id)
-        else:
-            if name and name.lower() in q_lower:
-                anchors.append(node_id)
+        name = str(attrs.get("name", "")).strip()
+        if name and _canon_for_match(name) in q_canon:
+            anchors.append(node_id)
     return anchors
 
 
-def _collect(anchors: list[str], graph: nx.DiGraph, depth: int):
+def _collect(anchors, graph, depth):
     visited = set(anchors)
     frontier = set(anchors)
     edges: list[tuple[str, str, dict]] = []
@@ -97,7 +90,7 @@ def _collect(anchors: list[str], graph: nx.DiGraph, depth: int):
     return visited, edges
 
 
-def _format(visited: set[str], edges: list[tuple[str, str, dict]], graph: nx.DiGraph):
+def _format(visited, edges, graph):
     lines = ["Узлы:"]
     for n in sorted(visited):
         attrs = graph.nodes[n]
@@ -116,7 +109,7 @@ def _format(visited: set[str], edges: list[tuple[str, str, dict]], graph: nx.DiG
 
 
 def local_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
-    """Локальный поиск: якоря из вопроса, обход окрестности, один вызов LLM.
+    """Локальный поиск: якоря → BFS вглубь → один вызов LLM.
 
     Refused без вызова модели, если в вопросе есть неизвестный код или нет якорей.
     """
@@ -169,7 +162,7 @@ def _parse_partial(text: str) -> tuple[str, int] | None:
 
 
 def global_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
-    """Глобальный поиск: map по сводкам сообществ, reduce по полезным ответам."""
+    """Глобальный поиск: map по сводкам, reduce по полезным ответам."""
     if not kb.communities:
         return Answer(text="Нет сообществ.", refused=True)
 

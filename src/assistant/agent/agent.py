@@ -18,7 +18,7 @@ SYSTEM_PROMPT = """Ты — ассистент диспетчера сервис
 """
 
 MAX_STEPS = 8
-CODE_RE = re.compile(r"[A-Za-zА-Яа-я]{2,5}-\d+[A-Za-z]?")
+CODE_RE = re.compile(r"[A-Za-zА-Яа-я]{1,5}-\d+[A-Za-z]?")
 PART_TOOLS = {"get_price", "check_stock", "create_service_order"}
 ORDER_TOOL = "create_service_order"
 
