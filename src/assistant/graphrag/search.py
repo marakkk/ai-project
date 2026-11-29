@@ -3,6 +3,7 @@
 import json
 import logging
 import re
+from collections import Counter
 
 from assistant.graphrag.extraction import _canon_for_match, _norm_code
 from assistant.infra.llm import LLMClient
@@ -260,17 +261,81 @@ def _parse_partial(text: str) -> tuple[str, int] | None:
     return answer, score
 
 
+def _global_evidence(question, kb):
+    """Select graph evidence and calculate counts without the language model."""
+    graph = kb.graph
+    anchors = _find_anchors(question, kb)
+    lines = {n for n in anchors if n.startswith("ProductLine:")}
+    q = question.lower()
+    aggregate = bool(re.search(r"отказ|отказыва|лома", q) and (
+        lines or re.search(r"чаще|больше всего|частот|сколько", q)
+    ))
+    retired = bool(lines and re.search(r"снят|сняты|производств|устарев", q))
+    if not (aggregate or retired):
+        return _collect(anchors, graph, depth=3, question=question), ""
+    models = {
+        u for u, v, d in graph.edges(data=True)
+        if d.get("type") == "BELONGS_TO" and (not lines or v in lines)
+    }
+    if not lines:
+        models.update(n for n in graph if n.startswith("Model:"))
+    explicit = {n for n in anchors if n.startswith("Model:")}
+    if explicit:
+        models &= explicit
+    edges = []
+    by_model = Counter()
+    by_component = Counter()
+    parts = {
+        v for u, v, d in graph.edges(data=True)
+        if u in models and d.get("type") == "HAS_PART"
+    }
+    replaced = {u for u, v, d in graph.edges(data=True)
+                if d.get("type") == "REPLACED_BY"}
+    for u, v, d in graph.edges(data=True):
+        kind = d.get("type")
+        if kind == "BELONGS_TO" and u in models:
+            edges.append((u, v, d))
+        elif aggregate and kind == "FAILED" and u in models:
+            edges.append((u, v, d))
+            by_model[u] += d.get("weight", 1)
+            by_component[v] += d.get("weight", 1)
+        elif retired and ((kind == "HAS_PART" and u in models and v in replaced)
+                          or (kind == "REPLACED_BY" and u in parts)):
+            edges.append((u, v, d))
+    stats = []
+    if aggregate:
+        for label, counts in (("Отказы по моделям", by_model),
+                              ("Отказы по компонентам", by_component)):
+            stats.append(label + ": " + "; ".join(
+                f"{n}: {count}" for n, count in counts.most_common()
+            ))
+        stats.append(f"Всего отказов: {sum(by_model.values())}")
+    if retired:
+        stats.append("Детали из руководств с указанной заменой: "
+                     + ", ".join(sorted(parts & replaced)))
+    return ({n for u, v, _ in edges for n in (u, v)}, edges), "\n".join(stats)
+
+
 def global_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
-    """Глобальный поиск: map по сводкам, reduce по полезным ответам."""
+    """Map по всем сводкам, reduce с проверяемыми фактами графа."""
+    if _unknown_code_in(question, kb):
+        return Answer(text="В базе знаний нет такого кода.", refused=True)
     if not kb.communities:
         return Answer(text="Нет сообществ.", refused=True)
 
+    (visited, edges), stats = _global_evidence(question, kb)
+    context, facts, sources = _format(visited, edges, kb.graph)
     partials: list[str] = []
     for community in kb.communities:
+        summary = community.summary
+        if edges:
+            summary += "\nПроверенные факты графа:\n" + context
+        if stats:
+            summary += "\nРассчитанная статистика:\n" + stats
         try:
             response = llm.chat(
                 [{"role": "user", "content": _GLOBAL_MAP_PROMPT.format(
-                    question=question, summary=community.summary)}],
+                    question=question, summary=summary)}],
                 json_schema=MAP_SCHEMA,
             )
         except Exception as e:  # noqa: BLE001
@@ -286,16 +351,21 @@ def global_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
     if not partials:
         return Answer(text="В сводках нет ответа.", refused=True)
 
+    evidence = "\n".join(f"- {p}" for p in partials)
+    if edges:
+        evidence += "\nПроверенные факты (приоритет над сводками):\n" + context
+    if stats:
+        evidence += "\nИтоговая статистика (не складывай повторно):\n" + stats
     try:
         response = llm.chat([{
             "role": "user",
             "content": _GLOBAL_REDUCE_PROMPT.format(
-                question=question,
-                partials="\n".join(f"- {p}" for p in partials),
+                question=question, partials=evidence,
             ),
         }])
     except Exception as e:  # noqa: BLE001
         logger.warning("global_search reduce failed: %s", e)
         return Answer(text="", refused=True)
 
-    return Answer(text=_text_of(response).strip(), refused=False)
+    text = _text_of(response).strip()
+    return Answer(text=text, sources=sources, facts=facts, refused=not bool(text))
