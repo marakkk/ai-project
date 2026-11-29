@@ -65,25 +65,124 @@ def _unknown_code_in(question: str, kb: KnowledgeBase) -> bool:
 def _find_anchors(question: str, kb: KnowledgeBase) -> list[str]:
     q_canon = _canon_for_match(question)
     anchors: list[str] = []
+
     for node_id, attrs in kb.graph.nodes(data=True):
         name = str(attrs.get("name", "")).strip()
-        if name and _canon_for_match(name) in q_canon:
+        if not name:
+            continue
+
+        name_canon = _canon_for_match(name)
+        entity_type = str(node_id).split(":", 1)[0]
+
+        if entity_type in {"Model", "Part", "ErrorCode", "Procedure"}:
+            pattern = rf"(?<!\w){re.escape(name_canon)}(?!\w)"
+            matched = bool(re.search(pattern, q_canon))
+        else:
+            matched = name_canon in q_canon
+            if not matched and entity_type == "Component":
+                words = name.lower().split()
+                if words and len(words[0]) >= 5:
+                    stem = words[0].rstrip("ьяа")
+                    pattern = rf"(?<!\w){re.escape(stem)}(?:ь|я|а|у|ю|ем|ом)?"
+                    if len(words) > 1:
+                        pattern += r"\s+" + re.escape(" ".join(words[1:]))
+                    matched = bool(re.search(pattern + r"(?!\w)", question.lower()))
+
+        if matched:
             anchors.append(node_id)
+
     return anchors
 
 
-def _collect(anchors, graph, depth):
+def _collect(anchors, graph, depth, question=""):
     visited = set(anchors)
     frontier = set(anchors)
     edges: list[tuple[str, str, dict]] = []
+    seen_edges = set()
+
+    models = {n for n in anchors if graph.nodes[n].get("type") == "Model"}
+    components = {n for n in anchors if graph.nodes[n].get("type") == "Component"}
+    for node in anchors:
+        if graph.nodes[node].get("type") == "ErrorCode":
+            components.update(
+                v for v in graph.successors(node)
+                if graph[node][v].get("type") == "INDICATES"
+            )
+
+    model_parts = {
+        v for model in models for v in graph.successors(model)
+        if graph[model][v].get("type") == "HAS_PART"
+    }
+    if components:
+        model_parts = {
+            p for p in model_parts
+            if any(
+                graph[p][v].get("type") == "IS_A" and v in components
+                for v in graph.successors(p)
+            )
+        }
+
+    q = question.lower()
+    only_line = bool(models and re.search(r"линейк", q) and not components)
+    only_procedure = bool(re.search(r"регламент", q) and not models)
+    explicit_parts = {n for n in anchors if graph.nodes[n].get("type") == "Part"}
+    only_replacement = bool(explicit_parts and re.search(r"замен", q) and not models)
+    replacement_types = {"REPLACED_BY"}
+    if re.search(r"постав|производител", q):
+        replacement_types.add("SUPPLIED_BY")
+    only_part_models = bool(explicit_parts and re.search(r"модел", q) and not models)
     for _ in range(depth):
         nxt: set[str] = set()
-        for u in frontier:
+        for u in sorted(frontier):
+            candidates = []
             for v in graph.successors(u):
-                edges.append((u, v, dict(graph[u][v])))
-                if v not in visited:
-                    visited.add(v)
-                    nxt.add(v)
+                kind = graph[u][v].get("type")
+                if kind == "HAS_PART" and ((models and v not in model_parts)
+                                           or (explicit_parts and v not in explicit_parts)):
+                    continue
+                if only_replacement and kind not in replacement_types:
+                    continue
+                if only_part_models and kind != "HAS_PART":
+                    continue
+                if only_line and kind != "BELONGS_TO":
+                    continue
+                if only_procedure and kind not in {"INDICATES", "FIXED_BY"}:
+                    continue
+                if kind == "FAILED" and components and v not in components:
+                    continue
+                candidates.append((u, v))
+
+            for v in graph.predecessors(u):
+                kind = graph[v][u].get("type")
+                if only_line or only_replacement:
+                    continue
+                if only_part_models and kind != "HAS_PART":
+                    continue
+                if only_procedure:
+                    if kind == "INDICATES":
+                        candidates.append((v, u))
+                    continue
+                if kind == "HAS_PART" and u in explicit_parts:
+                    candidates.append((v, u))
+                    continue
+                if explicit_parts:
+                    continue
+                if kind != "IS_A":
+                    continue
+                if graph.nodes[v].get("type") != "Part":
+                    continue
+                if models and v not in model_parts:
+                    continue
+                candidates.append((v, u))
+
+            for src, dst in candidates:
+                if (src, dst) not in seen_edges:
+                    edges.append((src, dst, dict(graph[src][dst])))
+                    seen_edges.add((src, dst))
+                neighbor = dst if src == u else src
+                if neighbor not in visited:
+                    visited.add(neighbor)
+                    nxt.add(neighbor)
         frontier = nxt
         if not frontier:
             break
@@ -120,7 +219,7 @@ def local_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
     if not anchors:
         return Answer(text="Вопрос не содержит сущностей из базы знаний.", refused=True)
 
-    visited, edges = _collect(anchors, kb.graph, depth=2)
+    visited, edges = _collect(anchors, kb.graph, depth=3, question=question)
     context, facts, sources = _format(visited, edges, kb.graph)
 
     try:
