@@ -1,6 +1,7 @@
 """Поиск сообществ в графе знаний и их сводки. Требование FR-3."""
 
 import logging
+from collections import Counter
 
 import networkx as nx
 from networkx.algorithms.community import louvain_communities
@@ -15,6 +16,8 @@ _SUMMARY_PROMPT = """Ты — аналитик сервисной службы �
 Составь сводку 3–5 предложений: о чём кластер, какие узлы отказывают чаще
 (смотри веса рёбер FAILED), какие замены/поставщики/процедуры важны.
 Не выдумывай факты, которых нет в списке. Не более 150 слов.
+Частоту отказов бери только из рассчитанной статистики FAILED.
+Внешние связи приведены для контекста; не суммируй их повторно.
 
 Узлы:
 {nodes}
@@ -49,11 +52,12 @@ def detect_communities(graph: nx.DiGraph) -> list[Community]:
 
     undirected = nx.Graph()
     undirected.add_nodes_from(graph.nodes)
-    for u, v in graph.edges():
+    for u, v, data in graph.edges(data=True):
+        weight = data.get("weight", 1)
         if undirected.has_edge(u, v):
-            undirected[u][v]["weight"] += 1
+            undirected[u][v]["weight"] += weight
         else:
-            undirected.add_edge(u, v, weight=1)
+            undirected.add_edge(u, v, weight=weight)
 
     isolates = [n for n in undirected.nodes if undirected.degree(n) == 0]
     iso_set = set(isolates)
@@ -100,7 +104,7 @@ def summarize_community(
         (
             (u, v, data)
             for u, v, data in graph.edges(data=True)
-            if u in node_set and v in node_set
+            if u in node_set or v in node_set
         ),
         key=lambda t: -t[2].get("weight", 0),
     )
@@ -112,7 +116,18 @@ def summarize_community(
         seen.add(key)
         weight = data.get("weight", 1)
         edge_lines.append(f"- {u} --{rtype}--> {v} (вес {weight})")
-    edge_text = "\n".join(edge_lines) if edge_lines else "(внутренних связей нет)"
+    failures: Counter[str] = Counter()
+    for u, v, data in edge_iter:
+        if u in node_set and data.get("type") == "FAILED":
+            failures[v] += data.get("weight", 1)
+    statistics = "; ".join(
+        f"{name}: {count}" for name, count in sorted(failures.items())
+    ) or "нет зарегистрированных отказов моделей этого сообщества"
+    edge_lines.append(
+        f"Статистика FAILED только по моделям сообщества: {statistics}. "
+        f"Всего: {sum(failures.values())}."
+    )
+    edge_text = "\n".join(edge_lines)
 
     try:
         response = llm.chat([
