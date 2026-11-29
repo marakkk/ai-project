@@ -6,15 +6,25 @@ import re
 
 from assistant.agent.tools import TOOL_SCHEMAS
 from assistant.infra.erp_client import ErpUnavailable
-from assistant.infra.llm import LLMClient
+from assistant.infra.llm import LLMClient, tool_message
 from assistant.infra.schemas import AgentResult, ToolStep
 
 logger = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = """Ты — ассистент диспетчера сервисной службы «ПолярТех».
-Найди в базе знаний деталь для модели и кода ошибки, проверь замену и снятие
-с производства, узнай остаток и цену в ERP. Заказ создавай только после
-явного подтверждения. Не выдумывай коды, числа и цены. Ссылайся на источники.
+Для вопросов о конкретных моделях, деталях, регламентах и ошибках используй
+search_knowledge. Для обзорной статистики используй summarize_topic.
+Для определения детали по модели и ошибке сначала найди факты в графе.
+Проследи всю цепочку REPLACED_BY до последней детали.
+Запрашивай get_price только если нужна цена, check_stock — если нужен остаток
+или подготовка заказа. Не перебирай склады без запроса пользователя.
+Используй точные значения price_rub и qty из успешных ответов ERP.
+Не утверждай, что данных нет, если инструмент вернул нужное значение.
+Если инструмент вернул ошибку, сообщи об отсутствии подтверждённых данных.
+Для создания заказа используй create_service_order только по запросу заказа;
+подтверждение проверяется программно. Не утверждай, что заказ создан,
+если инструмент не подтвердил создание. Не выдумывай коды, числа и цены.
+Ссылайся на источники.
 """
 
 MAX_STEPS = 8
@@ -52,7 +62,7 @@ def _precheck(name: str, args: dict, question: str, known: set[str]):
             return f"Код {part_id} не встречался в вопросе или данных"
     if name == ORDER_TOOL:
         qty = args.get("qty")
-        if not isinstance(qty, int) or qty < 1:
+        if not isinstance(qty, int) or isinstance(qty, bool) or qty < 1:
             return f"Некорректное qty: {qty!r}"
         if not re.search(rf"\b{qty}\b", question):
             return f"Количество {qty} не названо пользователем"
@@ -116,7 +126,7 @@ def run_agent(
     pending_action: dict | None = None
     final_answer = ""
 
-    while True:
+    for _ in range(max_steps + 1):
         tool_arg = TOOL_SCHEMAS if executed_count < max_steps else None
         try:
             response = llm.chat(messages, tools=tool_arg)
@@ -133,11 +143,11 @@ def run_agent(
             final_answer = content.strip()
             break
 
-        messages.append({
-            "role": "assistant",
-            "content": content,
-            "tool_calls": tool_calls,
-        })
+        messages.append(
+            response.as_message()
+            if hasattr(response, "as_message")
+            else {"role": "assistant", "content": content, "tool_calls": tool_calls}
+        )
 
         for call in tool_calls:
             name = getattr(call, "name", "") or ""
@@ -165,7 +175,8 @@ def run_agent(
                         result = executed[cache_key]
                     else:
                         try:
-                            result = _call_with_retry(tools[name], args)
+                            result = (tools[name](**args) or {} if name == ORDER_TOOL
+                                      else _call_with_retry(tools[name], args))
                             executed[cache_key] = result
                             executed_count += 1
                             if isinstance(result, dict):
@@ -184,12 +195,25 @@ def run_agent(
                 tool=name, args=args, result=result, error=error,
             ))
             tool_response = result if result is not None else {"error": error}
-            messages.append({
-                "role": "tool",
-                "tool_call_id": call_id,
-                "name": name,
-                "content": json.dumps(tool_response, ensure_ascii=False, default=str),
-            })
+
+            if hasattr(call, "id") and hasattr(call, "name") and hasattr(call, "arguments"):
+                messages.append(tool_message(call, tool_response))
+            else:
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": json.dumps(tool_response, ensure_ascii=False, default=str),
+                })
+
+    if not final_answer:
+        final_answer = "Не удалось подтвердить ответ данными."
+        refused = True
+
+    erp_reads = [s for s in steps if s.tool in {"get_price", "check_stock"}]
+    if erp_reads and all(
+        s.error or not s.result or s.result.get("error") for s in erp_reads
+    ):
+        refused = True
 
     if final_answer and _validate_answer(final_answer, question, steps) == "retry":
         messages.append({"role": "assistant", "content": final_answer})
